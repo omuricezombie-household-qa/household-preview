@@ -1,0 +1,78 @@
+name: Deploy isolated QA ZIP
+run-name: QA deploy - ${{ inputs.version }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact payload to deploy to the fixed QA URL
+        required: true
+        default: legacy
+        type: choice
+        options:
+          - legacy
+          - candidate
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: isolated-qa-pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.repository == 'omuricezombie-household-qa/household-preview'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify and extract exact existing ZIP
+        env:
+          QA_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, stat, urllib.request, zipfile
+          versions = {
+              'legacy': ('household_v0280_preview_runtime.zip', 71835086, '92f4a561d1dcb34a4312288df5b6b6cc80f3fd3a59f8cdae008b357ec8eb0c32'),
+              'candidate': ('household_v0281c2_pwa_deployable_site.zip', 71882848, '1ede95cc927f76e5818b05dcb496be48c8f9aaf9d364dbe929c49b5d6b55fe3b'),
+          }
+          name, size, expected = versions[os.environ['QA_VERSION']]
+          url = 'https://github.com/omuricezombie-household-qa/household-preview/releases/download/qa-payloads-v0281c2/' + name
+          with urllib.request.urlopen(url, timeout=120) as response:
+              data = response.read(size + 1)
+          assert len(data) == size and hashlib.sha256(data).hexdigest() == expected, 'ZIP identity mismatch'
+          pathlib.Path('payload.zip').write_bytes(data)
+          root = pathlib.Path('_site')
+          root.mkdir()
+          with zipfile.ZipFile('payload.zip') as archive:
+              assert len(archive.infolist()) == 309 and archive.testzip() is None, 'ZIP count/CRC mismatch'
+              names = archive.namelist()
+              assert len(names) == len(set(names)), 'Duplicate paths'
+              for info in archive.infolist():
+                  path = pathlib.PurePosixPath(info.filename)
+                  assert not path.is_absolute() and '..' not in path.parts and '\\' not in info.filename, 'Unsafe path'
+                  assert not stat.S_ISLNK(info.external_attr >> 16), 'Symlink forbidden'
+                  target = root / path
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(archive.read(info))
+                  assert target.read_bytes() == archive.read(info), 'Extraction mismatch'
+              if os.environ['QA_VERSION'] == 'candidate':
+                  manifest = json.loads(archive.read('pwa-release-manifest.json'))
+                  assert manifest['release'] == 'v0.2.81-candidate.2'
+                  entries = manifest['manifest']['core'] + manifest['manifest']['assets']
+                  assert len(entries) == 308
+                  for entry in entries:
+                      payload = archive.read(entry['source'].removeprefix('./'))
+                      assert len(payload) == entry['bytes'] and hashlib.sha256(payload).hexdigest() == entry['sha256']
+          (root / '.nojekyll').touch(exist_ok=True)
+          print(json.dumps({'version': os.environ['QA_VERSION'], 'zip_bytes': size, 'zip_sha256': expected, 'exact_files': 309, 'crc_ok': True}))
+          PY
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+      - name: Upload exact runtime files only
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - name: Deploy fixed QA URL
+        id: deployment
+        uses: actions/deploy-pages@v5
