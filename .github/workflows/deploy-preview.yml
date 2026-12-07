@@ -64,12 +64,17 @@ jobs:
                   for entry in entries:
                       payload = archive.read(entry['source'].removeprefix('./'))
                       assert len(payload) == entry['bytes'] and hashlib.sha256(payload).hexdigest() == entry['sha256']
+          diag_url = 'https://raw.githubusercontent.com/omuricezombie-household-qa/household-preview/e04c148e1496a0c63a86c457638200be89071bdd/qa-diagnostic.html'
+          with urllib.request.urlopen(diag_url, timeout=30) as response:
+              diag = response.read(2023)
+          assert len(diag) == 2022 and hashlib.sha256(diag).hexdigest() == 'a2c706832af011cb01ec999e0e492f2bf5bd729bb3db3a7af94b46f7ded371e2', 'Diagnostic identity mismatch'
+          (root / 'qa-diagnostic.html').write_bytes(diag)
           (root / '.nojekyll').touch(exist_ok=True)
           print(json.dumps({'version': os.environ['QA_VERSION'], 'zip_bytes': size, 'zip_sha256': expected, 'exact_files': 309, 'crc_ok': True}))
           PY
       - name: Setup Pages
         uses: actions/configure-pages@v5
-      - name: Upload exact runtime files only
+      - name: Upload verified runtime and QA diagnostic
         id: upload
         uses: actions/upload-pages-artifact@v3
         with:
