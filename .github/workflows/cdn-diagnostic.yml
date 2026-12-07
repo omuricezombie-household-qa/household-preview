@@ -1,0 +1,68 @@
+name: Diagnose isolated CDN worker
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/cdn-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    if: github.repository == 'omuricezombie-household-qa/household-preview'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install test browser
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Inspect fresh synthetic browser against actual HTTPS
+        run: |
+          python3 -u - <<'PY'
+          import json,time,pathlib
+          from playwright.sync_api import sync_playwright
+          url='https://omuricezombie-household-qa.github.io/household-preview/'
+          result={'url':url,'events':[],'timeline':[]}
+          def event(kind,value):
+              result['events'].append({'kind':kind,'value':value});print(kind,str(value)[:2500],flush=True)
+          state_script='''async()=>{
+            const regs=await navigator.serviceWorker.getRegistrations();
+            const names=await caches.keys();let ledger=null;
+            const name=names.find(n=>n==='household-pool-lab-%2Fhousehold-preview%2F-ledger');
+            if(name){const r=await caches.match(new URL('__pool_ledger__',location.href),{cacheName:name});if(r){const e=await r.json();const s=JSON.parse(e.payload);ledger={active:s.active?.release,pending:s.pending?{release:s.pending.release,phase:s.pending.phase,objects:s.pending.objects?.length}:null};}}
+            return {version:window.HAM?.DB?.APP_VERSION,status:document.getElementById('status')?.textContent,regs:regs.map(r=>({scope:r.scope,active:r.active?.state,waiting:r.waiting?.state,installing:r.installing?.state})),cacheNames:names,ledger,storage:await navigator.storage.estimate()};
+          }'''
+          with sync_playwright() as pw:
+              browser=pw.chromium.launch(args=['--no-sandbox']);context=browser.new_context()
+              context.on('console',lambda m:event('console-'+m.type,m.text) if m.type in ('error','warning') else None)
+              context.on('requestfailed',lambda r:event('request-failed',{'url':r.url,'failure':r.failure}))
+              context.on('response',lambda r:event('http-error',{'url':r.url,'status':r.status}) if r.status>=400 else None)
+              def worker_seen(w):
+                  event('serviceworker',w.url)
+                  w.on('close',lambda:event('worker-closed',w.url))
+                  try:
+                      info=w.evaluate('''()=>{self.addEventListener('unhandledrejection',e=>console.error('SW_REJECT',String(e.reason)));self.addEventListener('error',e=>console.error('SW_ERROR',e.message));return {url:self.location.href,locks:!!self.navigator?.locks?.request,scope:self.registration.scope}}''')
+                      event('worker-environment',info)
+                  except Exception as e:event('worker-inspection',str(e))
+              context.on('serviceworker',worker_seen)
+              page=context.new_page();page.on('pageerror',lambda e:event('page-error',str(e)))
+              page.goto(url,wait_until='domcontentloaded',timeout=60000)
+              for i in range(24):
+                  page.wait_for_timeout(5000)
+                  try:s=page.evaluate(state_script)
+                  except Exception as e:event('state-read',str(e));continue
+                  s['elapsed_seconds']=(i+1)*5;result['timeline'].append(s);print('STATE',json.dumps(s),flush=True)
+                  if s.get('version')=='0.2.81-candidate.2':result['booted']=True;break
+              result['booted']=result.get('booted',False)
+              browser.close()
+          pathlib.Path('cdn-diagnostic-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+          print('BOOTED',result['booted'],flush=True)
+          assert result['booted'],'Actual CDN candidate did not boot; inspect diagnostic evidence'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: isolated-cdn-diagnostic
+          path: cdn-diagnostic-result.json
