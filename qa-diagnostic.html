@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>試験サイト・読取専用診断</title>
+<style>body{font:16px sans-serif;margin:20px;line-height:1.6}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f5f8;padding:12px}button{padding:12px}</style>
+<h1>試験サイト・読取専用診断</h1><p>更新の状態だけを表示します。家計データの読込・保存・削除、Service Workerの登録変更は行いません。</p>
+<button id="refresh">診断を更新</button><pre id="out">確認中</pre>
+<script>
+'use strict';
+const out=document.getElementById('out');
+const timeout=p=>Promise.race([p,new Promise((_,reject)=>setTimeout(()=>reject(Error('read timeout (10s)')),10000))]);
+const worker=w=>w?{scriptURL:w.scriptURL,state:w.state}:null;
+async function run(){
+ if(location.origin!=='https://omuricezombie-household-qa.github.io'||!location.pathname.startsWith('/household-preview/')){out.textContent='試験サイト専用です';return;}
+ const result={time:new Date().toISOString(),origin:location.origin,secure:window.isSecureContext,userAgent:navigator.userAgent};
+ out.textContent='確認中';
+ try{result.controller=worker(navigator.serviceWorker?.controller);result.registrations=(await timeout(navigator.serviceWorker.getRegistrations())).filter(r=>r.scope.startsWith(location.origin+'/household-preview/')).map(r=>({scope:r.scope,active:worker(r.active),waiting:worker(r.waiting),installing:worker(r.installing)}));}catch(e){result.serviceWorkerError=String(e);}
+ try{result.cacheNames=(await timeout(caches.keys())).filter(n=>n.startsWith('household-asset-manager-')||n.startsWith('household-pool-lab-%2Fhousehold-preview%2F-'));}catch(e){result.cacheError=String(e);}
+ try{result.storage=await timeout(navigator.storage.estimate());}catch(e){result.storageError=String(e);}
+ out.textContent=JSON.stringify(result,null,2);
+}
+document.getElementById('refresh').onclick=run;run();
+</script></html>
