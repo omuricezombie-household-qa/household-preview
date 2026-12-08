@@ -1,0 +1,95 @@
+name: Verify isolated bounded legacy rollback adapter
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/cdn-bounded-rollback.yml']
+permissions:
+  contents: read
+jobs:
+  rollback:
+    if: github.repository == 'omuricezombie-household-qa/household-preview'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check adapter guards and exclusive changes
+        run: node .github/workflows/qa-adapter-guards.cjs .github/workflows/deploy-preview.yml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install independent test browser
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Actual HTTPS candidate to bounded legacy with synthetic data
+        run: |
+          python -u - <<'PY'
+          import json,time,pathlib,hashlib,urllib.request
+          from playwright.sync_api import sync_playwright
+          URL='https://omuricezombie-household-qa.github.io/household-preview/'
+          CANDIDATE='b2911139ee175b4139fe3622d526c5d35faf667a885d0bad163e76edf8e94574'
+          ADAPTER='7f4439de5291cd4a73701eeb9e96f4452afe93e55e39a24b673574cd68596c70'
+          OLD='df01b55766379484cc0bde6bbcd33b390dde1300b5c41e237e88bd470dbae3b4'
+          result={'url':URL,'adapter':'legacy-install-bounded-r1','canonicalRollbackValidated':False,'checks':[],'events':[]}
+          def event(k,v):
+              result['events'].append({'kind':k,'value':v});print(k,str(v)[:1500],flush=True)
+          def check(k,v):
+              result['checks'].append({'name':k,'pass':bool(v)});print('CHECK',k,bool(v),flush=True);assert v,k
+          def get(name):
+              req=urllib.request.Request(URL+name,headers={'Cache-Control':'no-cache'})
+              return urllib.request.urlopen(req,timeout=25).read()
+          def published():
+              try:return hashlib.sha256(get('service-worker.js')).hexdigest()
+              except Exception as e:event('publication-read',str(e));return None
+          def wait_publication(wanted):
+              deadline=time.monotonic()+480
+              while time.monotonic()<deadline:
+                  if published()==wanted:return
+                  time.sleep(3)
+              raise AssertionError('publication wait timeout '+wanted)
+          def read(p):
+              return p.evaluate("async()=>({sentinel:(await HAM.DB.get('settings','cdnSyntheticSentinel'))?.value,account:(await HAM.DB.get('accounts','cdnSyntheticAccount'))?.name,db:HAM.DB.DB_NAME,schema:HAM.DB.SCHEMA_VERSION,stores:HAM.DB.STORES.length})")
+          def boot(p,version):
+              p.wait_for_function("v=>window.HAM?.DB?.APP_VERSION===v&&!document.body.classList.contains('app-booting')&&navigator.serviceWorker.controller?.state==='activated'",arg=version,timeout=180000)
+          try:
+              print('WAIT_FOR_EXACT_CANDIDATE_DEPLOY',flush=True);wait_publication(CANDIDATE)
+              check('initial server is exact candidate worker',published()==CANDIDATE)
+              with sync_playwright() as pw:
+                  b=pw.chromium.launch(args=['--no-sandbox']);c=b.new_context()
+                  c.on('requestfailed',lambda r:event('request-failed',{'url':r.url,'failure':r.failure}))
+                  c.on('console',lambda m:event('console-'+m.type,m.text) if m.type in ('warning','error') else None)
+                  p=c.new_page();p.on('pageerror',lambda e:event('page-error',str(e)));p.goto(URL,wait_until='domcontentloaded',timeout=60000)
+                  boot(p,'0.2.81-candidate.2');check('candidate actual HTTPS boots',True)
+                  p.evaluate("async()=>{await HAM.DB.put('settings',{key:'cdnSyntheticSentinel',value:'fictional-only-123'});await HAM.DB.put('accounts',{id:'cdnSyntheticAccount',name:'fictional-bank-only',category:'bank',active:true})}")
+                  before=read(p);result['before']=before;p.reload(wait_until='domcontentloaded');boot(p,'0.2.81-candidate.2')
+                  check('candidate synthetic data survives reload',read(p)==before)
+                  c.set_offline(True);p.reload(wait_until='domcontentloaded');boot(p,'0.2.81-candidate.2')
+                  check('candidate offline data retained',read(p)==before);c.set_offline(False)
+                  print('CANDIDATE_READY_WAIT_FOR_BOUNDED_ROLLBACK_DEPLOY',flush=True);wait_publication(ADAPTER)
+                  manifest=json.loads(get('qa-rollback-transport-r1.json'));result['manifest']=manifest
+                  check('adapter explicitly differs from canonical rollback',manifest['adapter']=='legacy-install-bounded-r1' and manifest['canonicalRollbackValidated'] is False and manifest['modifiedRuntimeFiles']==['service-worker.js'] and manifest['runtimeFilesUnchanged']==308)
+                  check('canonical old worker backup remains exact',hashlib.sha256(get('qa-original-v0280-service-worker.js')).hexdigest()==OLD)
+                  q=c.new_page();q.goto(URL+'qa-update-bounded-r1.html',wait_until='domcontentloaded')
+                  check('helper identifies the limited QA transport change','元の旧版Service Workerによるrollback成功とは区別します。' in q.locator('body').inner_text())
+                  q.get_by_role('button',name='試験対応の旧版へ戻す',exact=True).click()
+                  q.get_by_role('status').filter(has_text='試験対応の旧版への切替処理が完了しました。').wait_for(timeout=230000)
+                  evidence=json.loads(q.locator('#result').inner_text());result['rollbackControlEvidence']=evidence
+                  check('helper verified adapter worker bytes and SHA',any(x['kind']=='server' and x['value']['bytes']==73541 and x['value']['sha256']==ADAPTER for x in evidence))
+                  check('adapter worker activated',any(x['kind']=='outcome' and x['value']=='activated' for x in evidence))
+                  p.close();q.get_by_role('link',name='家計画面を開く',exact=True).click();p=q;boot(p,'0.2.80')
+                  check('old application preserves candidate synthetic data and schema',read(p)==before)
+                  cache=p.evaluate("async()=>{const c=await caches.open('household-asset-manager-v0.2.80'),js=await c.match('"+URL+"app.js?v=0280'),page=await c.match('"+URL+"index.html');return {keys:(await c.keys()).length,scriptType:js.headers.get('content-type'),index:await page.text()}}")
+                  check('all 303 old URLs cached and original index retained',cache['keys']>=303 and hashlib.sha256(cache['index'].encode()).hexdigest()=='31492b3748d72905dcfdbbcdda68ce771e1d5342d56b87bffb2493bee105666c')
+                  check('script response content type preserved','javascript' in cache['scriptType'])
+                  p.close();p=c.new_page();p.goto(URL,wait_until='domcontentloaded');boot(p,'0.2.80')
+                  check('old application close reopen data retained',read(p)==before)
+                  c.set_offline(True);p.reload(wait_until='domcontentloaded');boot(p,'0.2.80')
+                  check('old application offline reload data retained',read(p)==before);c.set_offline(False);b.close();result['success']=True
+          finally:
+              pathlib.Path('bounded-rollback-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bounded-rollback-evidence
+          path: bounded-rollback-result.json
