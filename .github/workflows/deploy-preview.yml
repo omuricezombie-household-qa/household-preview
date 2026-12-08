@@ -69,12 +69,56 @@ jobs:
               diag = response.read(2023)
           assert len(diag) == 2022 and hashlib.sha256(diag).hexdigest() == 'a2c706832af011cb01ec999e0e492f2bf5bd729bb3db3a7af94b46f7ded371e2', 'Diagnostic identity mismatch'
           (root / 'qa-diagnostic.html').write_bytes(diag)
+          helper = '''<!doctype html>
+          <html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>試験環境・更新確認 r1</title>
+          <style>body{font:16px system-ui;max-width:40rem;margin:2rem auto;padding:1rem;background:#f6f7fa;color:#17212c}button,a{font:inherit;display:inline-block;padding:.8rem;margin:.3rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;padding:1rem}button:disabled{opacity:.5}[hidden]{display:none!important}</style>
+          <h1>試験環境・更新確認 r1</h1><p>この画面は試験サイトだけで動きます。家計データの読込・保存・削除、キャッシュ削除、Service Worker解除は行いません。</p>
+          <p>配信中の旧版ファイルを照合してから、Service Workerへ更新確認を明示的に要求します。完了後、家計画面で版と123円の保持を確認してください。</p>
+          <button id="update" disabled>旧版への更新を確認</button><p id="status" role="status">対象サイトを確認しています。</p><a id="home" hidden>家計画面を開く</a><pre id="result"></pre>
+          <script>
+          'use strict';
+          const BASE='https://omuricezombie-household-qa.github.io/household-preview/';
+          const OLD_SHA='df01b55766379484cc0bde6bbcd33b390dde1300b5c41e237e88bd470dbae3b4';
+          const button=document.getElementById('update'),status=document.getElementById('status'),output=document.getElementById('result'),home=document.getElementById('home');
+          const entries=[];let inProgress=false;
+          function log(kind,value){entries.push({time:new Date().toISOString(),kind,value});output.textContent=JSON.stringify(entries,null,2);}
+          function bounded(p,ms,label){return new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(Error(label)),ms);Promise.resolve(p).then(v=>{clearTimeout(t);resolve(v)},e=>{clearTimeout(t);reject(e)})})}
+          function allowed(){return location.origin==='https://omuricezombie-household-qa.github.io'&&location.pathname==='/household-preview/qa-update-r1.html'&&location.protocol==='https:';}
+          async function snapshot(reg){return {scope:reg.scope,active:reg.active?.state||null,waiting:reg.waiting?.state||null,installing:reg.installing?.state||null};}
+          if(allowed()&&'serviceWorker' in navigator){button.disabled=false;status.textContent='ボタンを押すまで更新操作は行いません。';home.href=BASE+'?qa_rollback=r1';}else{status.textContent='この試験サイト以外では実行できません。';}
+          button.onclick=async()=>{
+           if(inProgress||!allowed())return;inProgress=true;button.disabled=true;home.hidden=true;let reg,listener,settle;
+           try{
+            status.textContent='旧版の配信ファイルを照合しています。';
+            const r=await bounded(fetch(BASE+'service-worker.js',{cache:'no-store',redirect:'error'}),30000,'配信ファイルの取得が時間切れになりました。');
+            if(!r.ok||r.url!==BASE+'service-worker.js')throw Error('旧版ファイルを取得できませんでした。');
+            const bytes=await r.arrayBuffer(),sha=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('');
+            log('server',{bytes:bytes.byteLength,sha256:sha});
+            if(bytes.byteLength!==21706||sha!==OLD_SHA)throw Error('配信中のファイルが検証済み旧v0.2.80と一致しないため中止しました。');
+            reg=await navigator.serviceWorker.getRegistration(BASE);if(!reg||reg.scope!==BASE||!reg.active||reg.active.scriptURL!==BASE+'service-worker.js')throw Error('対象の有効なService Workerが見つかりません。');
+            log('before',await snapshot(reg));status.textContent='旧版への更新を確認しています。この画面を開いたままお待ちください。';
+            const observed=new Set();const changed=new Promise(resolve=>{settle=resolve});
+            function watch(){const w=reg.installing||reg.waiting;if(!w||observed.has(w))return;observed.add(w);const state=()=>{log('worker-state',w.state);if(w.state==='activated')settle('activated');if(w.state==='redundant')settle('redundant')};w.addEventListener('statechange',state);state();}
+            listener=watch;reg.addEventListener('updatefound',listener);watch();
+            await bounded(reg.update(),45000,'更新確認が時間切れになりました。');watch();
+            let outcome='no-new-worker';
+            if(observed.size){outcome=await bounded(changed,180000,'更新の準備が時間切れになりました。削除せず表示結果をお知らせください。');}
+            log('outcome',outcome);log('after',await snapshot(reg));
+            if(outcome==='redundant')throw Error('旧版Service Workerのインストールが完了しませんでした。表示結果をお知らせください。');
+            status.textContent=outcome==='activated'?'旧版への切替処理が完了しました。家計画面でv0.2.80と123円の保持を確認してください。':'更新確認が完了しました。家計画面を開き、表示版を確認してください。';home.hidden=false;
+           }catch(e){log('error',String(e.message||e));status.textContent=String(e.message||e);}
+           finally{if(reg&&listener)reg.removeEventListener('updatefound',listener);inProgress=false;button.disabled=false;}
+          };
+          </script></html>
+          '''.encode('utf-8')
+          assert len(helper) == 5164 and hashlib.sha256(helper).hexdigest() == 'c5908b553c39b202388b3c00098a58bc40dc2482a2427b974cb05f007374e7c3', 'QA control identity mismatch'
+          (root / 'qa-update-r1.html').write_bytes(helper)
           (root / '.nojekyll').touch(exist_ok=True)
           print(json.dumps({'version': os.environ['QA_VERSION'], 'zip_bytes': size, 'zip_sha256': expected, 'exact_files': 309, 'crc_ok': True}))
           PY
       - name: Setup Pages
         uses: actions/configure-pages@v5
-      - name: Upload verified runtime and QA diagnostic
+      - name: Upload verified runtime and QA controls
         id: upload
         uses: actions/upload-pages-artifact@v3
         with:
