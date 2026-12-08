@@ -1,0 +1,62 @@
+name: Verify bounded fetch and serial cache writes
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/cdn-storage-bounded.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.repository == 'omuricezombie-household-qa/household-preview'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install independent test browser
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Verify all exact files with bounded fetch and serial cache writes
+        run: |
+          python -u - <<'PY'
+          import urllib.request,time,pathlib,json,hashlib
+          from playwright.sync_api import sync_playwright
+          BASE='https://omuricezombie-household-qa.github.io/household-preview/'
+          URL=BASE+'qa-storage-r2.html'
+          result={'url':URL,'checks':[]}
+          def check(name,v):
+              result['checks'].append({'name':name,'pass':bool(v)});print('CHECK',name,bool(v),flush=True);assert v,name
+          deadline=time.monotonic()+180
+          while True:
+              try:
+                  if urllib.request.urlopen(URL,timeout=20).status==200:break
+              except Exception:
+                  if time.monotonic()>deadline:raise
+                  time.sleep(3)
+          try:
+              with sync_playwright() as pw:
+                  b=pw.chromium.launch(args=['--no-sandbox']);c=b.new_context();p=c.new_page();p.goto(URL,wait_until='domcontentloaded',timeout=60000)
+                  before=p.evaluate('async()=>({dbs:await indexedDB.databases(),caches:await caches.keys(),regs:(await navigator.serviceWorker.getRegistrations()).map(r=>r.scope)})')
+                  check('no writes or registrations before gesture',not before['regs'] and not before['caches'] and not before['dbs'])
+                  p.evaluate("async()=>{const c=await caches.open('qa-ci-protected-sentinel');await c.put('"+BASE+"__qa_ci_sentinel__',new Response('synthetic-sentinel'));}")
+                  p.get_by_role('button',name='少数並列で保存を確認').click();p.get_by_role('status').filter(has_text='保存診断完了：').wait_for(timeout=240000)
+                  data=json.loads(p.locator('#result').inner_text());result['probe']=data;print('BOUNDED_STORAGE_RESULT',json.dumps(data,ensure_ascii=False),flush=True)
+                  check('303 exact fetches writes and readbacks succeeded',data['success'] and data['fetched']==303 and data['saved']==303 and data['entries']==303 and data['notChecked']==0)
+                  check('bounded fetch and serial write modes',data['maxFetches']==4 and data['serialWrites'])
+                  check('exact total bytes and no failures',data['bytes']==72035589 and not data['failures'])
+                  check('owned temporary cache deleted',data['cleanup']['ownCacheDeleted'])
+                  after=p.evaluate('async()=>({dbs:await indexedDB.databases(),caches:await caches.keys(),regs:(await navigator.serviceWorker.getRegistrations()).map(r=>r.scope)})');result['before']=before;result['after']=after
+                  check('IndexedDB unchanged and only owned cache removed',after['dbs']==before['dbs'] and after['caches']==['qa-ci-protected-sentinel'])
+                  check('unrelated cache content intact',p.evaluate("async()=>await(await(await caches.open('qa-ci-protected-sentinel')).match('"+BASE+"__qa_ci_sentinel__')).text()")=='synthetic-sentinel')
+                  check('only narrow diagnostic scope',after['regs']==[BASE+'qa-storage-scope-r2/'])
+                  p.goto(URL+'?guard=1',wait_until='domcontentloaded');check('wrong page URL rejects execution',not p.get_by_role('button',name='少数並列で保存を確認').is_enabled());b.close();result['success']=True
+          finally:
+              pathlib.Path('qa-bounded-storage-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-bounded-storage-evidence
+          path: qa-bounded-storage-result.json
