@@ -1,0 +1,64 @@
+name: Verify isolated read-only network probe
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/cdn-network-probe.yml']
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.repository == 'omuricezombie-household-qa/household-preview'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install independent test browser
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Actual HTTPS probe, exact files and no data/cache writes
+        run: |
+          python -u - <<'PY'
+          import urllib.request,time,pathlib,json
+          from playwright.sync_api import sync_playwright
+          BASE='https://omuricezombie-household-qa.github.io/household-preview/'
+          URL=BASE+'qa-network-r1.html'
+          result={'url':URL,'checks':[]}
+          def check(name,v):
+              result['checks'].append({'name':name,'pass':bool(v)});print('CHECK',name,bool(v),flush=True);assert v,name
+          deadline=time.monotonic()+180
+          while True:
+              try:
+                  r=urllib.request.urlopen(URL,timeout=20)
+                  if r.status==200:break
+              except Exception:
+                  if time.monotonic()>deadline:raise
+                  time.sleep(3)
+          try:
+              with sync_playwright() as pw:
+                  b=pw.chromium.launch(args=['--no-sandbox']);c=b.new_context();p=c.new_page()
+                  p.goto(URL,wait_until='domcontentloaded',timeout=60000)
+                  check('button enabled on exact QA URL',p.get_by_role('button',name='配信ファイルの取得を診断').is_enabled())
+                  before=p.evaluate('async()=>({dbs:await indexedDB.databases(),caches:await caches.keys(),regs:(await navigator.serviceWorker.getRegistrations()).map(r=>r.scope)})')
+                  check('no registration or cache before user gesture',not before['regs'] and not before['caches'] and not before['dbs'])
+                  p.get_by_role('button',name='配信ファイルの取得を診断').click()
+                  p.get_by_role('status').filter(has_text='取得診断完了：').wait_for(timeout=240000)
+                  data=json.loads(p.locator('#result').inner_text());result['probe']=data
+                  print('PROBE_RESULT',json.dumps(data,ensure_ascii=False),flush=True)
+                  check('all 303 exact query URLs hash and size verified',data['total']==303 and data['completed']==303 and data['passed']==303 and not data['failures'] and data['notChecked']==0)
+                  check('expected total verified bytes',data['bytes']==72035589)
+                  after=p.evaluate('async()=>({dbs:await indexedDB.databases(),caches:await caches.keys(),regs:(await navigator.serviceWorker.getRegistrations()).map(r=>r.scope)})');result['before']=before;result['after']=after
+                  check('no IndexedDB or CacheStorage writes',after['dbs']==before['dbs'] and after['caches']==before['caches'])
+                  check('only narrow diagnostic registration',after['regs']==[BASE+'qa-network-scope-r1/'])
+                  p.goto(URL+'?guard=1',wait_until='domcontentloaded');check('query-altered URL refuses execution',not p.get_by_role('button',name='配信ファイルの取得を診断').is_enabled())
+                  b.close();result['success']=True
+          finally:
+              pathlib.Path('qa-network-probe-result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-network-probe-evidence
+          path: qa-network-probe-result.json
